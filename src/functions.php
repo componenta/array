@@ -851,6 +851,42 @@ function array_sort(array $array, callable $callback, bool $descending = false):
 }
 
 /**
+ * Sorts rows by an integer field, preserving their keys and input order for ties.
+ *
+ * @template TKey of array-key
+ * @template TRow of array
+ * @param array<TKey, TRow> $rows
+ * @param int|string $field Key of the integer in each row
+ * @param bool $descending Sort highest values first
+ * @return array<TKey, TRow>
+ * @throws InvalidArgumentException If a row lacks the field or its value is not an integer
+ */
+function array_sort_by_int_field(
+    array $rows,
+    int|string $field = 'priority',
+    bool $descending = true,
+): array {
+    $values = [];
+    foreach ($rows as $key => $row) {
+        $value = is_array($row) ? ($row[$field] ?? null) : null;
+        if (!is_int($value)) {
+            throw new InvalidArgumentException(sprintf('Expected integer field "%s" at row "%s".', $field, $key));
+        }
+
+        $values[$key] = $value;
+    }
+
+    if ($descending) {
+        arsort($values, SORT_REGULAR);
+    } else {
+        asort($values, SORT_REGULAR);
+    }
+
+    // Restore the original rows in the order of the sorted keys.
+    return array_replace($values, $rows);
+}
+
+/**
  * Recursively sorts array
  *
  * @param array<array-key, mixed> $array Array

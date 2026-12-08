@@ -6,6 +6,7 @@ namespace Componenta\Array\Tests;
 
 use ArrayObject;
 use InvalidArgumentException;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use TypeError;
 
@@ -55,6 +56,7 @@ use function Componenta\Array\array_shuffle;
 use function Componenta\Array\array_skip;
 use function Componenta\Array\array_some;
 use function Componenta\Array\array_sort;
+use function Componenta\Array\array_sort_by_int_field;
 use function Componenta\Array\array_sort_recursive;
 use function Componenta\Array\array_take;
 use function Componenta\Array\array_undot;
@@ -739,6 +741,66 @@ final class ArrayUtilsTest extends TestCase
         $result = array_sort($array, fn($a, $b) => $a <=> $b, true);
 
         $this->assertSame(['c' => 3, 'b' => 2, 'a' => 1], $result);
+    }
+
+    public function testArraySortByIntFieldDefaultsToDescendingPriorityAndPreservesKeysAndTies(): void
+    {
+        $rows = [
+            'lowest' => ['priority' => PHP_INT_MIN, 'value' => 'low'],
+            21 => ['priority' => PHP_INT_MAX, 'value' => 'first tie'],
+            'near-highest' => ['priority' => PHP_INT_MAX - 1, 'value' => 'near'],
+            4 => ['priority' => PHP_INT_MAX, 'value' => 'second tie'],
+        ];
+
+        $sorted = array_sort_by_int_field($rows);
+
+        $this->assertSame([
+            21 => ['priority' => PHP_INT_MAX, 'value' => 'first tie'],
+            4 => ['priority' => PHP_INT_MAX, 'value' => 'second tie'],
+            'near-highest' => ['priority' => PHP_INT_MAX - 1, 'value' => 'near'],
+            'lowest' => ['priority' => PHP_INT_MIN, 'value' => 'low'],
+        ], $sorted);
+        $this->assertSame(['lowest', 21, 'near-highest', 4], array_keys($rows));
+    }
+
+    public function testArraySortByIntFieldCanSortAscendingByAnotherField(): void
+    {
+        $rows = [
+            8 => ['rank' => PHP_INT_MIN + 1, 'priority' => 3],
+            'first' => ['rank' => PHP_INT_MIN, 'priority' => 1],
+            2 => ['rank' => PHP_INT_MIN, 'priority' => 10],
+        ];
+
+        $this->assertSame(['first', 2, 8], array_keys(array_sort_by_int_field($rows, 'rank', descending: false)));
+    }
+
+    public function testArraySortByIntFieldAcceptsAnIntegerFieldKey(): void
+    {
+        $rows = ['low' => [1], 'high' => [2]];
+
+        $this->assertSame(['high' => [2], 'low' => [1]], array_sort_by_int_field($rows, 0));
+    }
+
+    public function testArraySortByIntFieldReturnsAnEmptyArrayForEmptyInput(): void
+    {
+        $this->assertSame([], array_sort_by_int_field([]));
+    }
+
+    #[DataProvider('invalidIntFieldRows')]
+    public function testArraySortByIntFieldRejectsInvalidRows(mixed $row): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        array_sort_by_int_field(['invalid' => $row]);
+    }
+
+    public static function invalidIntFieldRows(): iterable
+    {
+        yield 'missing field' => [[]];
+        yield 'numeric string' => [['priority' => '10']];
+        yield 'float' => [['priority' => 10.0]];
+        yield 'null' => [['priority' => null]];
+        yield 'object instead of a row' => [(object) ['priority' => 10]];
     }
 
     public function testArraySortRecursiveSortsNestedArrays(): void

@@ -82,6 +82,7 @@ Structure helpers:
 Ordering and set-like helpers:
 
 - `array_sort`
+- `array_sort_by_int_field` sorts records by an integer field. The default is `priority` in descending order. It retains the original keys and input order for ties. Missing or non-integer field values raise `InvalidArgumentException`.
 - `array_sort_recursive`
 - `array_shuffle`
 - `array_random`

@@ -82,6 +82,7 @@ array_set_path($data, 'user.email', 'ada@example.com');
 Сортировка и сравнение наборов:
 
 - `array_sort`
+- `array_sort_by_int_field` сортирует записи по целочисленному полю. По умолчанию используется поле `priority` и сортировка по убыванию. Функция сохраняет исходные ключи и порядок записей при равных значениях. Отсутствие поля или значение другого типа вызывает `InvalidArgumentException`.
 - `array_sort_recursive`
 - `array_shuffle`
 - `array_random`
