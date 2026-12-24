@@ -4,7 +4,10 @@ declare(strict_types=1);
 
 namespace Componenta\Array\Tests;
 
+use ArrayIterator;
 use ArrayObject;
+use Componenta\Arrayable\Arrayable;
+use Componenta\Types\ValueType;
 use InvalidArgumentException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
@@ -51,6 +54,7 @@ use function Componenta\Array\array_pull;
 use function Componenta\Array\array_put;
 use function Componenta\Array\array_query;
 use function Componenta\Array\array_random;
+use function Componenta\Array\array_set;
 use function Componenta\Array\array_set_path;
 use function Componenta\Array\array_shuffle;
 use function Componenta\Array\array_skip;
@@ -64,9 +68,411 @@ use function Componenta\Array\array_unique_by;
 use function Componenta\Array\array_where;
 use function Componenta\Array\array_wrap;
 use function Componenta\Array\is_accessible;
+use function Componenta\Array\to_array;
+
+/** @extends ArrayObject<string, mixed> */
+final class OffsetCounter extends ArrayObject
+{
+    public int $checks = 0;
+
+    public function offsetExists(mixed $key): bool
+    {
+        ++$this->checks;
+
+        return parent::offsetExists($key);
+    }
+}
 
 final class ArrayUtilsTest extends TestCase
 {
+    public function testArrayChunkByKeepsAllEntriesWhenAGroupReturns(): void
+    {
+        $items = ['x' => 1, 8 => '1', 0 => 'B', -3 => 1];
+
+        $this->assertSame(
+            [1 => ['x' => 1, 8 => '1', -3 => 1], 'B' => [0 => 'B']],
+            array_chunk_by($items, static fn(int|string $item) => $item),
+        );
+    }
+
+    public function testArrayTakeReturnsAllKeysForTheMostNegativeLimit(): void
+    {
+        $items = [5 => 'x', 'a' => null];
+
+        $this->assertSame($items, array_take($items, PHP_INT_MIN));
+    }
+
+    public function testArrayPullDoesNotUnsetAnAbsentFixedOffset(): void
+    {
+        $data = new \SplFixedArray(1);
+        $data[0] = 42;
+
+        $this->assertSame('missing', array_pull($data, 5, 'missing'));
+        $this->assertSame(42, $data[0]);
+    }
+
+    public function testArrayDotPreservesSparseKeysAndEmptyOrLiteralSegments(): void
+    {
+        $items = [7 => 'X', 'a' => ['b' => 'Z'], 0 => 'Y', '' => ['a' => 1], 'a.b' => 2, 'x\\' => ['07' => []]];
+
+        $this->assertSame(
+            [7 => 'X', 'a.b' => 'Z', 0 => 'Y', '.a' => 1, 'a\\.b' => 2, 'x\\\\.07' => []],
+            array_dot($items),
+        );
+    }
+
+    public function testArrayUndotRestoresNestedKeysWithoutConvertingPaddedNumbers(): void
+    {
+        $items = [7 => null, '' => ['' => ['a' => 1]], 'x.y' => 2, 'x' => ['y' => 3], 'x\\' => ['07' => [], -1 => 'end']];
+
+        $this->assertSame($items, array_undot(array_dot($items)));
+    }
+
+    /** @param array<string, mixed> $fields */
+    #[DataProvider('overlappingPaths')]
+    public function testArrayUndotRejectsOverlappingPathsWithoutDiscardingValues(array $fields): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        array_undot($fields);
+    }
+
+    /** @return iterable<string, array{array<string, mixed>}> */
+    public static function overlappingPaths(): iterable
+    {
+        yield 'null first' => [['a' => null, 'a.b' => 1]];
+        yield 'child first' => [['a.b' => 1, 'a' => 2]];
+        yield 'array first' => [['a' => ['x' => 0], 'a.b' => 1]];
+        yield 'same decoded leaf' => [['a\\q' => 1, 'a\\\\q' => 2]];
+        yield 'same decoded parent' => [['a\\q' => null, 'a\\\\q.b' => 2]];
+        yield 'decoded parent last' => [['a\\q.x' => 1, 'a\\q' => 2]];
+    }
+
+    public function testArrayQueryOmitsOnlyEmptyBranchesAndEncodesThePrefixOnce(): void
+    {
+        $items = ['x' => [], 'a' => [0 => 'a b', 'empty' => [], 2 => '+'], 'b' => false, 'c' => null, 'y' => []];
+
+        $this->assertSame('a[0]=a%20b&a[2]=%2B&b=&c=', array_query($items));
+        $this->assertSame('', array_query([[], ['x' => []]]));
+        $this->assertSame('q%26r[a%20b][0]=x%26y', array_query(['a b' => ['x&y']], 'q&r'));
+    }
+
+    public function testArrayJoinRejectsNestedArraysInsteadOfConvertingThemToText(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        array_join(['ok', ['nested']], ', ', ' and ');
+    }
+
+    public function testArrayPathChecksAMissingSimpleOffsetOnlyOnce(): void
+    {
+        $items = new OffsetCounter();
+
+        $this->assertSame('missing', array_path($items, 'key', 'missing'));
+        $this->assertSame(1, $items->checks);
+    }
+
+    public function testArrayPathWritesAndForgetsTheSameLiteralKeyThatItReads(): void
+    {
+        $items = ['a.b' => null, 'a' => ['b' => 1]];
+
+        array_set_path($items, 'a.b', 2);
+        $this->assertSame(2, array_path_or_fail($items, 'a.b'));
+        array_forget_path($items, 'a.b');
+
+        $this->assertSame(['a' => ['b' => 1]], $items);
+    }
+
+    public function testArrayPathEditsAnArrayInsideArrayAccessWithoutLosingSiblings(): void
+    {
+        $holder = new ArrayObject(['user' => ['id' => 2, 'active' => false], 'sibling' => true]);
+        $items = ['box' => $holder];
+
+        array_set_path($items, 'box.user.name', 'Ada');
+        array_forget_path($items, 'box.user.active');
+        array_forget_path($items, 'box.absent.name');
+
+        $this->assertSame($holder, $items['box']);
+        $this->assertSame(['user' => ['id' => 2, 'name' => 'Ada'], 'sibling' => true], $holder->getArrayCopy());
+    }
+
+    #[DataProvider('invalidResultKeys')]
+    public function testArrayPluckRejectsInvalidIndexesBeforeTheyCanReplaceOtherKeys(mixed $id): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        array_pluck([['id' => 1, 'v' => 'first'], ['id' => $id, 'v' => 'last']], 'v', 'id');
+    }
+
+    /** @return iterable<string, array{mixed}> */
+    public static function invalidResultKeys(): iterable
+    {
+        yield 'bool' => [true];
+        yield 'fraction' => [1.5];
+        yield 'array' => [[]];
+        yield 'object' => [new \stdClass()];
+    }
+
+    public function testArraySetDistinguishesPaddedStringKeysAndKeepsTheOriginalArray(): void
+    {
+        $input = [7 => 'old'];
+
+        $this->assertSame([7 => 'old', '07' => 'new'], array_set($input, '07', 'new'));
+        $this->assertSame([7 => 'old'], $input);
+    }
+
+    public function testArraySetMutatesAndReturnsTheSameObject(): void
+    {
+        $data = new ArrayObject(['name' => 'old']);
+
+        $this->assertSame($data, array_set($data, 'name', 'Ada'));
+        $this->assertSame('Ada', $data['name']);
+    }
+
+    public function testArraySortRecursiveLeavesReferencedInputUntouched(): void
+    {
+        $child = [2, 1];
+        $items = ['x' => &$child];
+
+        $this->assertSame(['x' => [1, 2]], array_sort_recursive($items));
+        $this->assertSame([2, 1], $child);
+    }
+
+    public function testArraySortRecursiveSortsDenseIntegerKeysConsistentlyOnEveryPass(): void
+    {
+        $items = ['y' => [7 => 'a', 2 => 'b'], 'x' => [1 => 'a', 0 => 'z']];
+        $sorted = array_sort_recursive($items);
+
+        $this->assertSame(['x' => ['a', 'z'], 'y' => [2 => 'b', 7 => 'a']], $sorted);
+        $this->assertSame($sorted, array_sort_recursive($sorted));
+        $this->assertSame([10, 2], array_sort_recursive([1 => 2, 0 => 10], SORT_NUMERIC, true));
+    }
+
+    public function testArraySortRecursiveRejectsNestedListsWithStringComparison(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        array_sort_recursive([['y'], ['x']], SORT_STRING);
+    }
+
+    public function testArrayUniqueByKeepsDistinctTypesAndTheFirstOriginalKey(): void
+    {
+        $object = new \stdClass();
+        $distinct = [7 => 1, 'one' => '1', 'padded' => '01', 'float' => 1.0, 'flag' => true, 'nil' => null,
+            'text' => ':1', 'object' => $object, 'other' => new \stdClass(), 'array' => [1]];
+        $items = $distinct + ['dup' => 1, 'dup2' => '1', 'dup3' => $object, 'dup4' => [1], 'dup5' => true];
+
+        $this->assertSame($distinct, array_unique_by($items, static fn(mixed $value) => $value));
+    }
+
+    public function testArrayCollapseReindexesNumbersAndKeepsTheLastStringValue(): void
+    {
+        $items = ['x' => [5 => 1, 'a' => null], 'skip' => false, 9 => [5 => 2, 'a' => 3]];
+
+        $this->assertSame([1, 'a' => 3, 2], array_collapse($items));
+        $this->assertSame([], array_collapse(['ignored', null]));
+    }
+
+    public function testArrayFlattenRespectsDepthAndDiscardsKeysAtEachFlattenedLevel(): void
+    {
+        $items = ['x' => ['a' => 1, 4 => ['b' => 2]], 'y' => [null, true]];
+
+        $this->assertSame([1, ['b' => 2], null, true], array_flatten($items, 1));
+        $this->assertSame([1, 2, null, true], array_flatten($items));
+    }
+
+    public function testArrayRandomCapsTheSampleAndPreservesOriginalKeys(): void
+    {
+        $this->assertSame(['id' => 7], array_random(['id' => 7], 2));
+        $items = [5 => null, '07' => false];
+        $this->assertSame($items, array_random($items, PHP_INT_MAX));
+    }
+
+    public function testArrayPullRemovesAnExistingNullEvenIfItMatchesTheDefault(): void
+    {
+        $items = ['x' => null, 'other' => 1];
+
+        $this->assertNull(array_pull($items, 'x'));
+        $this->assertSame(['other' => 1], $items);
+    }
+
+    public function testArrayPullPropagatesAnErrorWhenAnExistingKeyCannotBeRemoved(): void
+    {
+        $items = new /** @extends ArrayObject<string, int> */ class(['x' => 1]) extends ArrayObject {
+            public function offsetUnset(mixed $key): void
+            {
+                throw new \LogicException('Read-only storage');
+            }
+        };
+
+        $this->expectException(\LogicException::class);
+        $this->expectExceptionMessage('Read-only storage');
+        array_pull($items, 'x');
+    }
+
+    public function testArrayQueryRejectsAnObjectWithoutAStringRepresentation(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        array_query(['nested' => [new \stdClass()]]);
+    }
+
+    public function testArrayJoinSupportsScalarsAndStringableValuesAtAnyPosition(): void
+    {
+        $object = new class implements \Stringable {
+            public function __toString(): string
+            {
+                return 'last';
+            }
+        };
+
+        $this->assertSame('', array_join([]));
+        $this->assertSame('last', array_join([$object]));
+        $this->assertSame('0,,1 and last', array_join([0, null, true, $object], ',', ' and '));
+    }
+
+    public function testArrayPluckDistinguishesAnAbsentFieldFromAnUnreadableOne(): void
+    {
+        $this->assertSame([null, 'ok'], array_pluck([new \stdClass(), new ArrayObject(['name' => 'ok'])], 'name'));
+
+        $this->expectException(\Error::class);
+        array_pluck([new class { public string $name; }], 'name');
+    }
+
+    public function testArrayPluckPropagatesUnreadableIndexErrors(): void
+    {
+        $item = new class {
+            public string $value = 'a';
+            protected int $id = 1;
+        };
+
+        $this->expectException(\Error::class);
+        array_pluck([$item], 'value', 'id');
+    }
+
+    public function testArrayPluckKeepsZeroAndPaddedIndexesAndSkipsMissingOnes(): void
+    {
+        $items = [[1, 0], [2, null], [3, '00'], [4], [5, '0']];
+
+        $this->assertSame([0 => 5, '00' => 3], array_pluck($items, 0, 1));
+    }
+
+    public function testArrayPathOrFailDistinguishesPresentNullFromMissingValues(): void
+    {
+        $items = ['a' => new ArrayObject(['b' => null])];
+
+        $this->assertNull(array_path_or_fail($items, 'a.b'));
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('No such path');
+        array_path_or_fail($items, 'a.b.c', 'No such path');
+    }
+
+    public function testArrayDotPrefixAndPathOperationsAgreeOnEscapedSegments(): void
+    {
+        $items = ['a.b' => ['x\\y' => 1]];
+        $path = 'a\\.b.x\\\\y';
+
+        $this->assertSame(['root.' . $path => 1], array_dot($items, 'root'));
+        $this->assertSame(1, array_path_or_fail($items, $path));
+        array_set_path($items, $path, 2);
+        $this->assertSame(['a.b' => ['x\\y' => 2]], $items);
+        array_forget_path($items, $path);
+        $this->assertSame(['a.b' => []], $items);
+    }
+
+    public function testArrayGetTypedSupportsNullFloatArrayAndObjectValues(): void
+    {
+        $object = new ArrayObject();
+        $items = [null, 1.5, ['x'], $object];
+
+        $this->assertNull(array_get_typed($items, 0, ValueType::Null));
+        $this->assertSame(1.5, array_get_typed($items, 1, ValueType::Float));
+        $this->assertSame(['x'], array_get_typed($items, 2, ValueType::Array));
+        $this->assertSame($object, array_get_typed($items, 3, ValueType::Object));
+        $this->assertSame($object, array_get_typed($items, 3, \ArrayAccess::class));
+    }
+
+    public function testArraySetReplacesAReferenceWithoutWritingThroughToTheInput(): void
+    {
+        $current = 'old';
+        $items = [5 => 'first', 'x' => &$current, 2 => 'last'];
+
+        $updated = array_set($items, 'x', 'new');
+
+        $this->assertSame([5 => 'first', 'x' => 'new', 2 => 'last'], $updated);
+        $this->assertSame('old', $items['x']);
+        $this->assertSame('old', $current);
+    }
+
+    public function testArrayPluckRejectsStaticPropertiesAsInstanceFields(): void
+    {
+        $row = new class { public static string $title = 'shared'; };
+
+        $this->expectException(\Error::class);
+        array_pluck([$row], 'title');
+    }
+
+    public function testArraySortRecursiveRejectsObjectAndNumberComparisonBeforePhpEmitsANotice(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        array_sort_recursive([new \stdClass(), 1]);
+    }
+
+    public function testArrayPutReplacesAnArrayAccessEntry(): void
+    {
+        $items = new ArrayObject(['name' => 'old']);
+
+        array_put($items, 'name', 'new');
+
+        $this->assertSame('new', $items['name']);
+    }
+
+    public function testArrayForgetPathDoesNotAttemptToRemoveAMissingLeaf(): void
+    {
+        $box = new \SplFixedArray(1);
+        $items = ['box' => $box];
+
+        array_forget_path($items, 'box.9');
+
+        $this->assertSame(['box' => $box], $items);
+    }
+
+    public function testArrayFirstReturnsTheDefaultWhenEveryElementIsRejected(): void
+    {
+        $this->assertSame('missing', array_first([1, 3], self::isEven(...), 'missing'));
+    }
+
+    public function testArrayLastReturnsTheDefaultOnEmptyInput(): void
+    {
+        $this->assertSame('missing', array_last([], default: 'missing'));
+    }
+
+    public function testArraySortRecursiveOrdersNestedMapsByKeyInDescendingOrder(): void
+    {
+        $items = ['a' => [3 => 'c', 8 => 'a'], 'z' => [2, 1, 3]];
+
+        $this->assertSame(['z' => [3, 2, 1], 'a' => [8 => 'a', 3 => 'c']], array_sort_recursive($items, descending: true));
+    }
+
+    public function testArrayDiffDistinguishesMissingKeysFromNullAndArraysFromScalars(): void
+    {
+        $items = ['missing' => null, 'changed' => ['x' => 1], 'same' => null];
+        $other = ['changed' => 1, 'same' => null];
+
+        $this->assertSame(['missing' => null, 'changed' => ['x' => 1]], array_diff_assoc_recursive($items, $other));
+    }
+
+    public function testArrayMergeAppendsNumericKeysAfterTheHighestExistingIndex(): void
+    {
+        $this->assertSame([7 => 'a', 8 => 'b'], array_merge_recursive_distinct([7 => 'a'], [7 => 'b']));
+    }
+
+    public function testToArrayWrapsFalseAsAnElement(): void
+    {
+        $this->assertSame([false], to_array(false));
+    }
+
     public function testArrayHasReturnsTrueForExistingKey(): void
     {
         $array = ['name' => 'Martin', 'age' => 30];
@@ -95,6 +501,14 @@ final class ArrayUtilsTest extends TestCase
 
         $this->assertTrue(array_has($arrayObject, 'key'));
         $this->assertFalse(array_has($arrayObject, 'missing'));
+    }
+
+    public function testArrayHasChecksAMissingOffsetOnlyOnce(): void
+    {
+        $target = new OffsetCounter();
+
+        $this->assertFalse(array_has($target, 'missing'));
+        $this->assertSame(1, $target->checks);
     }
 
     public function testArrayHasAnyReturnsTrueIfAnyKeyExists(): void
@@ -191,9 +605,9 @@ final class ArrayUtilsTest extends TestCase
     {
         $array = ['name' => 'Martin', 'age' => 30, 'active' => true];
 
-        $this->assertSame('Martin', array_get_typed($array, 'name', 'string'));
-        $this->assertSame(30, array_get_typed($array, 'age', 'int'));
-        $this->assertTrue(array_get_typed($array, 'active', 'bool'));
+        $this->assertSame('Martin', array_get_typed($array, 'name', ValueType::String));
+        $this->assertSame(30, array_get_typed($array, 'age', ValueType::Int));
+        $this->assertTrue(array_get_typed($array, 'active', ValueType::Bool));
     }
 
     public function testArrayGetTypedThrowsExceptionForMissingKey(): void
@@ -203,7 +617,7 @@ final class ArrayUtilsTest extends TestCase
         $this->expectException(InvalidArgumentException::class);
         $this->expectExceptionMessage('Key "email" does not exist');
 
-        array_get_typed($array, 'email', 'string');
+        array_get_typed($array, 'email', ValueType::String);
     }
 
     public function testArrayGetTypedThrowsExceptionForWrongType(): void
@@ -213,7 +627,50 @@ final class ArrayUtilsTest extends TestCase
         $this->expectException(TypeError::class);
         $this->expectExceptionMessage('Expected type "string" for key "age", got "int"');
 
-        array_get_typed($array, 'age', 'string');
+        array_get_typed($array, 'age', ValueType::String);
+    }
+
+    public function testArrayGetTypedPreservesNativeTypesOfCallableValues(): void
+    {
+        $callback = static function (): never {
+            throw new \LogicException('The callback must not be invoked.');
+        };
+        $pair = [\DateTime::class, 'createFromFormat'];
+        $values = new ArrayObject(['strlen', $pair, $callback]);
+
+        $this->assertSame('strlen', array_get_typed($values, 0, ValueType::String));
+        $this->assertSame($pair, array_get_typed($values, 1, ValueType::Array));
+        $this->assertSame($callback, array_get_typed($values, 2, ValueType::Object));
+        foreach ($values as $key => $value) {
+            $this->assertSame($value, array_get_typed($values, $key, ValueType::Callable));
+        }
+    }
+
+    public function testArrayGetTypedReturnsTheSameResourceBeforeAndAfterClosing(): void
+    {
+        $stream = fopen('php://memory', 'r+');
+        $this->assertIsResource($stream);
+        $items = ['stream' => $stream];
+
+        try {
+            $this->assertSame($stream, array_get_typed($items, 'stream', ValueType::Resource));
+        } finally {
+            fclose($stream);
+        }
+
+        $this->assertSame($stream, array_get_typed($items, 'stream', ValueType::Resource));
+
+        $this->expectException(TypeError::class);
+        $this->expectExceptionMessage('Expected type "object" for key "stream", got "resource (closed)"');
+        array_get_typed($items, 'stream', ValueType::Object);
+    }
+
+    public function testArrayGetTypedRejectsTheWrongClass(): void
+    {
+        $this->expectException(TypeError::class);
+        $this->expectExceptionMessage('Expected type "ArrayObject" for key "item", got "stdClass"');
+
+        array_get_typed(['item' => new \stdClass()], 'item', ArrayObject::class);
     }
 
     public function testArrayGetTypedWorksWithClassTypes(): void
@@ -557,6 +1014,13 @@ final class ArrayUtilsTest extends TestCase
         $this->assertSame([1 => 'Martin', 2 => 'Anna'], $result);
     }
 
+    public function testArrayPluckUsesNumericObjectPropertiesForValuesAndKeys(): void
+    {
+        $rows = [(object) ['first', 7], (object) ['second', 'code']];
+
+        $this->assertSame([7 => 'first', 'code' => 'second'], array_pluck($rows, 0, 1));
+    }
+
     public function testArrayWrapWrapsNonArrayValue(): void
     {
         $result = array_wrap('value');
@@ -650,10 +1114,15 @@ final class ArrayUtilsTest extends TestCase
         $this->assertSame(['a' => 2, 'b' => 4, 'c' => 6], $result);
     }
 
+    private static function isEven(int $value): bool
+    {
+        return $value % 2 === 0;
+    }
+
     public function testArrayEveryReturnsTrueIfAllMatch(): void
     {
         $array = [2, 4, 6, 8];
-        $result = array_every($array, fn($value) => $value % 2 === 0);
+        $result = array_every($array, self::isEven(...));
 
         $this->assertTrue($result);
     }
@@ -661,7 +1130,7 @@ final class ArrayUtilsTest extends TestCase
     public function testArrayEveryReturnsFalseIfAnyDoesNotMatch(): void
     {
         $array = [2, 4, 5, 8];
-        $result = array_every($array, fn($value) => $value % 2 === 0);
+        $result = array_every($array, self::isEven(...));
 
         $this->assertFalse($result);
     }
@@ -669,7 +1138,7 @@ final class ArrayUtilsTest extends TestCase
     public function testArraySomeReturnsTrueIfAnyMatches(): void
     {
         $array = [1, 3, 4, 5];
-        $result = array_some($array, fn($value) => $value % 2 === 0);
+        $result = array_some($array, self::isEven(...));
 
         $this->assertTrue($result);
     }
@@ -677,7 +1146,7 @@ final class ArrayUtilsTest extends TestCase
     public function testArraySomeReturnsFalseIfNoneMatch(): void
     {
         $array = [1, 3, 5, 7];
-        $result = array_some($array, fn($value) => $value % 2 === 0);
+        $result = array_some($array, self::isEven(...));
 
         $this->assertFalse($result);
     }
@@ -706,6 +1175,13 @@ final class ArrayUtilsTest extends TestCase
 
         $this->assertIsArray($result);
         $this->assertCount(3, $result);
+    }
+
+    public function testArrayRandomRejectsAnEmptyArray(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        array_random([]);
     }
 
     public function testArrayRandomThrowsExceptionForInvalidCount(): void
@@ -794,6 +1270,7 @@ final class ArrayUtilsTest extends TestCase
         array_sort_by_int_field(['invalid' => $row]);
     }
 
+    /** @return iterable<string, array{mixed}> */
     public static function invalidIntFieldRows(): iterable
     {
         yield 'missing field' => [[]];
@@ -909,8 +1386,7 @@ final class ArrayUtilsTest extends TestCase
         $this->assertStringContainsString('user[age]=30', $result);
 
         parse_str($result, $parsed);
-        $this->assertSame('Martin', $parsed['user']['name']);
-        $this->assertSame('30', $parsed['user']['age']);
+        $this->assertSame(['user' => ['name' => 'Martin', 'age' => '30']], $parsed);
     }
 
     public function testArrayQueryHandlesSpecialCharacters(): void
@@ -925,7 +1401,10 @@ final class ArrayUtilsTest extends TestCase
     public function testArrayMapRecursiveAppliesCallbackRecursively(): void
     {
         $array = ['a' => 1, 'b' => ['c' => 2, 'd' => 3]];
-        $result = array_map_recursive($array, fn($value) => $value * 2);
+        $result = array_map_recursive($array, static function (mixed $value): int {
+            self::assertIsInt($value);
+            return $value * 2;
+        });
 
         $this->assertSame(['a' => 2, 'b' => ['c' => 4, 'd' => 6]], $result);
     }
@@ -940,8 +1419,8 @@ final class ArrayUtilsTest extends TestCase
 
     public function testArrayFindKeyReturnsNullIfNoMatch(): void
     {
-        $array = ['a' => 1, 'b' => 2, 'c' => 3];
-        $result = array_find_key($array, fn($value) => $value > 10);
+        $array = ['a' => 1, 'b' => 3, 'c' => 5];
+        $result = array_find_key($array, self::isEven(...));
 
         $this->assertNull($result);
     }
@@ -952,5 +1431,32 @@ final class ArrayUtilsTest extends TestCase
         $result = array_filter_null($array);
 
         $this->assertSame([0 => 1, 2 => 2, 4 => 3], $result);
+    }
+
+    public function testToArrayPrefersTheArrayableRepresentationOverIteration(): void
+    {
+        $value = new /** @extends ArrayIterator<int, string> */ class (['from iteration']) extends ArrayIterator implements Arrayable {
+            /** @return array{source: string} */
+            public function toArray(): array
+            {
+                return ['source' => 'from Arrayable'];
+            }
+        };
+
+        $this->assertSame(['source' => 'from Arrayable'], to_array($value));
+    }
+
+    public function testToArrayPreservesKeysAndNestedObjectIdentityWhenIterating(): void
+    {
+        $nested = new ArrayObject(['id' => 17]);
+        $entries = [7 => $nested, 'code' => null, 2 => 'last'];
+
+        $this->assertSame($entries, to_array(new ArrayIterator($entries)));
+        $this->assertSame($entries, to_array(new ArrayObject($entries)));
+    }
+
+    public function testToArrayReturnsAnEmptyArrayForNull(): void
+    {
+        $this->assertSame([], to_array(null));
     }
 }

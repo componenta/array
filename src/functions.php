@@ -5,23 +5,24 @@ declare(strict_types=1);
 namespace Componenta\Array;
 
 use ArrayAccess;
+use Componenta\Array\Internal\Dot;
+use Componenta\Array\Internal\Text;
 use Componenta\Arrayable\Arrayable;
+use Componenta\Types\TypeMode;
+use Componenta\Types\ValueType;
 use InvalidArgumentException;
 use TypeError;
 
 /**
  * Checks if a key exists in an array or ArrayAccess object
  *
- * @param array<array-key, mixed>|ArrayAccess $target Array or ArrayAccess object
- * @param int|string $key Key to check
+ * @template TKey of array-key
+ * @param array<array-key, mixed>|ArrayAccess<contravariant TKey, *> $target
+ * @param TKey $key Key to check
  * @return bool True if key exists
  */
 function array_has(array|ArrayAccess $target, int|string $key): bool
 {
-    if (isset($target[$key])) {
-        return true;
-    }
-
     if (is_array($target)) {
         return array_key_exists($key, $target);
     }
@@ -32,8 +33,9 @@ function array_has(array|ArrayAccess $target, int|string $key): bool
 /**
  * Checks if at least one of the specified keys exists
  *
- * @param array<array-key, mixed>|ArrayAccess $target Array or ArrayAccess object
- * @param array<int|string> $keys Keys to check
+ * @template TKey of array-key
+ * @param array<array-key, mixed>|ArrayAccess<TKey, *> $target
+ * @param array<TKey> $keys Keys to check
  * @return bool
  */
 function array_has_any(array|ArrayAccess $target, array $keys): bool
@@ -45,8 +47,9 @@ function array_has_any(array|ArrayAccess $target, array $keys): bool
 /**
  * Checks if all specified keys exist
  *
- * @param array<array-key, mixed>|ArrayAccess $target Array or ArrayAccess object
- * @param array<int|string> $keys Keys to check
+ * @template TKey of array-key
+ * @param array<array-key, mixed>|ArrayAccess<TKey, *> $target
+ * @param array<TKey> $keys Keys to check
  * @return bool
  */
 function array_has_all(array|ArrayAccess $target, array $keys): bool
@@ -58,8 +61,9 @@ function array_has_all(array|ArrayAccess $target, array $keys): bool
 /**
  * Checks if a key is missing
  *
- * @param array<array-key, mixed>|ArrayAccess $target Array or ArrayAccess object
- * @param int|string $key Key to check
+ * @template TKey of array-key
+ * @param array<array-key, mixed>|ArrayAccess<TKey, *> $target
+ * @param TKey $key Key to check
  * @return bool
  */
 function array_missing(array|ArrayAccess $target, int|string $key): bool
@@ -78,20 +82,21 @@ function array_contains(array $target, mixed $value, bool $strict = true): bool
 }
 
 /**
- * Gets a value from array/ArrayAccess with type guarantee
+ * Gets a value matching a runtime category or a class or interface name.
  *
- * @template T
- * @param array<array-key, mixed>|ArrayAccess $target Array or ArrayAccess object
- * @param int|string $key Key to get value from
- * @param class-string<T>|'string'|'int'|'float'|'bool'|'array'|'object'|'null' $expectedType Expected type
- * @return T|string|int|float|bool|array<array-key, mixed>|object|null
+ * @template T of object
+ * @template TKey of array-key
+ * @param array<array-key, mixed>|ArrayAccess<TKey, *> $target
+ * @param TKey $key Key to get value from
+ * @param ValueType|class-string<T> $expectedType
+ * @return ($expectedType is ValueType ? mixed : T)
  * @throws InvalidArgumentException If key does not exist
  * @throws TypeError If value type does not match expected type
  */
 function array_get_typed(
     array|ArrayAccess $target,
     int|string $key,
-    string $expectedType
+    ValueType|string $expectedType,
 ): mixed {
     if (!array_has($target, $key)) {
         throw new InvalidArgumentException(
@@ -100,39 +105,31 @@ function array_get_typed(
     }
 
     $value = $target[$key];
-    $actualType = get_debug_type($value);
-
-    $isValid = match ($expectedType) {
-        'string' => is_string($value),
-        'int' => is_int($value),
-        'float' => is_float($value),
-        'bool' => is_bool($value),
-        'array' => is_array($value),
-        'object' => is_object($value),
-        'null' => is_null($value),
-        default => $value instanceof $expectedType,
-    };
-
-    if (!$isValid) {
-        throw new TypeError(
-            sprintf(
-                'Expected type "%s" for key "%s", got "%s"',
-                $expectedType,
-                $key,
-                $actualType
-            )
-        );
+    if ($expectedType instanceof ValueType) {
+        $mode = $expectedType === ValueType::Callable ? TypeMode::CallableFirst : TypeMode::Native;
+        if (ValueType::of($value, $mode) === $expectedType) {
+            return $value;
+        }
+        $expectedType = $expectedType->value;
+    } elseif ($value instanceof $expectedType) {
+        return $value;
     }
 
-    return $value;
+    throw new TypeError(sprintf(
+        'Expected type "%s" for key "%s", got "%s"',
+        $expectedType,
+        $key,
+        get_debug_type($value),
+    ));
 }
 
 /**
  * Gets a value from array/ArrayAccess with default value
  *
  * @template T
- * @param array<array-key, mixed>|ArrayAccess $target Array or ArrayAccess object
- * @param int|string $key Key to get value from
+ * @template TKey of array-key
+ * @param array<array-key, mixed>|ArrayAccess<TKey, *> $target
+ * @param TKey $key Key to get value from
  * @param T $default Default value
  * @return mixed|T
  */
@@ -145,17 +142,33 @@ function array_get(array|ArrayAccess $target, int|string $key, mixed $default = 
     return $target[$key];
 }
 
-function array_set(array|ArrayAccess $target, mixed $key, mixed $value): array|ArrayAccess
+/**
+ * Return the updated array or update the supplied ArrayAccess object.
+ *
+ * @template TKey of array-key
+ * @template TValue
+ * @param array<array-key, mixed>|ArrayAccess<TKey, TValue> $target
+ * @param TKey $key
+ * @param TValue $value
+ * @return array<array-key, mixed>|ArrayAccess<TKey, TValue>
+ */
+function array_set(array|ArrayAccess $target, int|string $key, mixed $value): array|ArrayAccess
 {
-    $target[$key] = $value;
+    if (is_array($target)) {
+        return array_replace($target, [$key => $value]);
+    }
+
+    $target->offsetSet($key, $value);
+
     return $target;
 }
 
 /**
  * Gets a value or throws an exception if key does not exist
  *
- * @param array<array-key, mixed>|ArrayAccess $target Array or ArrayAccess object
- * @param int|string $key Key to get value from
+ * @template TKey of array-key
+ * @param array<array-key, mixed>|ArrayAccess<TKey, *> $target
+ * @param TKey $key Key to get value from
  * @param string|null $message Custom error message
  * @return mixed
  * @throws InvalidArgumentException If key does not exist
@@ -175,22 +188,21 @@ function array_get_or_fail(array|ArrayAccess $target, int|string $key, ?string $
  * Gets a value using dot notation (a.b.c)
  *
  * @template T
- * @param array<array-key, mixed>|ArrayAccess $target Array or ArrayAccess object
+ * @param array<array-key, mixed>|ArrayAccess<contravariant string, *> $target
  * @param string $path Path in dot notation
  * @param T $default Default value
  * @return mixed|T
  */
 function array_path(array|ArrayAccess $target, string $path, mixed $default = null): mixed
 {
-    if (array_has($target, $path)) {
+    $segments = Dot::segments($path);
+    if ((count($segments) !== 1 || $segments[0] !== $path) && array_has($target, $path)) {
         return $target[$path];
     }
 
-    $segments = explode('.', $path);
     $current = $target;
-
     foreach ($segments as $segment) {
-        if (!is_accessible($current) || !array_has($current, $segment)) {
+        if ((!is_array($current) && !$current instanceof ArrayAccess) || !array_has($current, $segment)) {
             return $default;
         }
 
@@ -203,7 +215,7 @@ function array_path(array|ArrayAccess $target, string $path, mixed $default = nu
 /**
  * Gets a value using dot notation or throws an exception
  *
- * @param array<array-key, mixed>|ArrayAccess $target Array or ArrayAccess object
+ * @param array<array-key, mixed>|ArrayAccess<contravariant string, *> $target
  * @param string $path Path in dot notation
  * @param string|null $message Custom error message
  * @return mixed
@@ -211,31 +223,23 @@ function array_path(array|ArrayAccess $target, string $path, mixed $default = nu
  */
 function array_path_or_fail(array|ArrayAccess $target, string $path, ?string $message = null): mixed
 {
-    if (array_has($target, $path)) {
-        return $target[$path];
+    $missing = new \stdClass();
+    $value = array_path($target, $path, $missing);
+    if ($value === $missing) {
+        throw new InvalidArgumentException(
+            $message ?? sprintf('Required path "%s" does not exist', $path)
+        );
     }
 
-    $segments = explode('.', $path);
-    $current = $target;
-
-    foreach ($segments as $segment) {
-        if (!is_accessible($current) || !array_has($current, $segment)) {
-            throw new InvalidArgumentException(
-                $message ?? sprintf('Required path "%s" does not exist', $path)
-            );
-        }
-
-        $current = $current[$segment];
-    }
-
-    return $current;
+    return $value;
 }
 
 /**
  * Gets only specified keys from array
  *
- * @param array<array-key, mixed>|ArrayAccess $target Array or ArrayAccess object
- * @param array<int|string> $keys Keys to pick
+ * @template TKey of array-key
+ * @param array<array-key, mixed>|ArrayAccess<TKey, *> $target
+ * @param array<TKey> $keys Keys to pick
  * @return array<array-key, mixed>
  */
 function array_only(array|ArrayAccess $target, array $keys): array
@@ -272,28 +276,36 @@ function array_except(array $target, array $keys): array
 /**
  * Sets a value in array or ArrayAccess by reference
  *
- * @param array<array-key, mixed>|ArrayAccess $target Array or ArrayAccess object
- * @param int|string $key Key
- * @param mixed $value Value
+ * @template TKey of array-key
+ * @template TValue
+ * @param array<array-key, mixed>|ArrayAccess<TKey, TValue> $target
+ * @param TKey $key
+ * @param TValue $value
  * @return void
  */
 function array_put(array|ArrayAccess &$target, int|string $key, mixed $value): void
 {
-    $target[$key] = $value;
+    if (is_array($target)) {
+        $target[$key] = $value;
+    } else {
+        $target->offsetSet($key, $value);
+    }
 }
 
 /**
  * Adds a value only if the key does not exist
  *
- * @param array<array-key, mixed>|ArrayAccess $target Array or ArrayAccess object
- * @param int|string $key Key
- * @param mixed $value Value
- * @return array|ArrayAccess
+ * @template TKey of array-key
+ * @template TValue
+ * @param array<array-key, mixed>|ArrayAccess<TKey, TValue> $target
+ * @param TKey $key
+ * @param TValue $value
+ * @return array<array-key, mixed>|ArrayAccess<TKey, TValue>
  */
 function array_add(array|ArrayAccess &$target, int|string $key, mixed $value): array|ArrayAccess
 {
     if (!array_has($target, $key)) {
-        $target[$key] = $value;
+        array_put($target, $key, $value);
     }
 
     return $target;
@@ -309,28 +321,15 @@ function array_add(array|ArrayAccess &$target, int|string $key, mixed $value): a
  */
 function array_set_path(array &$target, string $path, mixed $value): void
 {
-    $segments = explode('.', $path);
-    $current = &$target;
-
-    foreach ($segments as $i => $segment) {
-        if ($i === count($segments) - 1) {
-            $current[$segment] = $value;
-            return;
-        }
-
-        if (!isset($current[$segment]) || !is_array($current[$segment])) {
-            $current[$segment] = [];
-        }
-
-        $current = &$current[$segment];
-    }
+    Dot::change($target, $path, $value, remove: false);
 }
 
 /**
  * Removes a key from array or ArrayAccess
  *
- * @param array<array-key, mixed>|ArrayAccess $target Array or ArrayAccess object
- * @param int|string $key Key to remove
+ * @template TKey of array-key
+ * @param array<array-key, mixed>|ArrayAccess<TKey, *> $target
+ * @param TKey $key Key to remove
  * @return void
  */
 function array_forget(array|ArrayAccess &$target, int|string $key): void
@@ -351,35 +350,26 @@ function array_forget(array|ArrayAccess &$target, int|string $key): void
  */
 function array_forget_path(array &$target, string $path): void
 {
-    $segments = explode('.', $path);
-    $current = &$target;
-
-    foreach ($segments as $i => $segment) {
-        if ($i === count($segments) - 1) {
-            unset($current[$segment]);
-            return;
-        }
-
-        if (!isset($current[$segment]) || !is_array($current[$segment])) {
-            return;
-        }
-
-        $current = &$current[$segment];
-    }
+    Dot::change($target, $path, null, remove: true);
 }
 
 /**
  * Gets and removes a value from array
  *
  * @template T
- * @param array<array-key, mixed>|ArrayAccess $target Array or ArrayAccess object
- * @param int|string $key Key
+ * @template TKey of array-key
+ * @param array<array-key, mixed>|ArrayAccess<TKey, *> $target
+ * @param TKey $key Key
  * @param T $default Default value
  * @return mixed|T
  */
 function array_pull(array|ArrayAccess &$target, int|string $key, mixed $default = null): mixed
 {
-    $value = array_get($target, $key, $default);
+    if (!array_has($target, $key)) {
+        return $default;
+    }
+
+    $value = $target[$key];
     array_forget($target, $key);
 
     return $value;
@@ -419,10 +409,12 @@ function array_flatten(array $array, int $depth = 0): array
     foreach ($array as $item) {
         if (!is_array($item)) {
             $result[] = $item;
-        } elseif ($depth === 1) {
-            $result = array_merge($result, array_values($item));
-        } else {
-            $result = array_merge($result, array_flatten($item, $depth > 0 ? $depth - 1 : 0));
+            continue;
+        }
+
+        $values = $depth === 1 ? $item : array_flatten($item, $depth > 0 ? $depth - 1 : 0);
+        foreach ($values as $value) {
+            $result[] = $value;
         }
     }
 
@@ -430,46 +422,35 @@ function array_flatten(array $array, int $depth = 0): array
 }
 
 /**
- * Collapses an array of arrays into a single array
+ * Merges array entries and skips values that are not arrays.
  *
- * @param array<array-key, array<array-key, mixed>> $array Array of arrays
+ * @param array<array-key, mixed> $array
  * @return array<array-key, mixed>
  */
 function array_collapse(array $array): array
 {
-    $result = [];
-
+    $parts = [];
     foreach ($array as $values) {
-        if (!is_array($values)) {
-            continue;
+        if (is_array($values)) {
+            $parts[] = $values;
         }
-
-        $result = array_merge($result, $values);
     }
 
-    return $result;
+    return array_merge(...$parts);
 }
 
 /**
  * Converts multi-dimensional array to flat array with dot keys
  *
  * @param array<array-key, mixed> $array Array
- * @param string $prepend Key prefix
- * @return array<string, mixed>
+ * @param string $prepend Encoded path prefix
+ * @return array<array-key, mixed>
  */
 function array_dot(array $array, string $prepend = ''): array
 {
     $result = [];
 
-    foreach ($array as $key => $value) {
-        $newKey = $prepend !== '' ? $prepend . '.' . $key : (string) $key;
-
-        if (is_array($value) && !empty($value)) {
-            $result = array_merge($result, array_dot($value, $newKey));
-        } else {
-            $result[$newKey] = $value;
-        }
-    }
+    Dot::flatten($array, $prepend === '' ? null : $prepend, $result);
 
     return $result;
 }
@@ -477,15 +458,38 @@ function array_dot(array $array, string $prepend = ''): array
 /**
  * Converts array with dot keys to multi-dimensional array
  *
- * @param array<string, mixed> $array Array with dot keys
+ * @param array<array-key, mixed> $array Array with dot keys
+ * @throws InvalidArgumentException If a decoded path collides with another entry
  * @return array<array-key, mixed>
  */
 function array_undot(array $array): array
 {
     $result = [];
 
+    // A leaf may itself be an array. Only branches created here can have children.
+    $branches = [];
     foreach ($array as $key => $value) {
-        array_set_path($result, $key, $value);
+        $segments = Dot::segments((string) $key);
+        $last = array_pop($segments);
+        $current = &$result;
+        $prefix = null;
+
+        foreach ($segments as $segment) {
+            $prefix = $prefix === null ? Dot::escape($segment) : $prefix . '.' . Dot::escape($segment);
+            if (!array_key_exists($segment, $current)) {
+                $branches[$prefix] = true;
+                $current[$segment] = [];
+            } elseif (!isset($branches[$prefix]) || !is_array($current[$segment])) {
+                throw new InvalidArgumentException(sprintf('Path "%s" is also a value.', $prefix));
+            }
+            $current = &$current[$segment];
+        }
+
+        if (array_key_exists($last, $current)) {
+            throw new InvalidArgumentException(sprintf('Conflicting path "%s".', $key));
+        }
+        $current[$last] = $value;
+        unset($current);
     }
 
     return $result;
@@ -591,33 +595,49 @@ function array_last(array $array, ?callable $callback = null, mixed $default = n
  *
  * @param array<array-key, mixed> $array Array of arrays or objects
  * @param string|int $value Key to extract values
- * @param string|int|null $key Key for indexing result
+ * @param string|int|null $key Index field. Missing or null indexes are skipped.
+ * @throws InvalidArgumentException If a non-null index is not an integer or string
+ * @throws \Error If a declared object property cannot be read
  * @return array<array-key, mixed>
  */
 function array_pluck(array $array, string|int $value, string|int|null $key = null): array
 {
+    $read = static function (mixed $item, string|int $field): mixed {
+        if (is_array($item) || $item instanceof ArrayAccess) {
+            return $item[$field] ?? null;
+        }
+
+        $name = (string) $field;
+        if (!is_object($item) || !property_exists($item, $name)) {
+            return null;
+        }
+        if ($item::class !== \stdClass::class && (new \ReflectionProperty($item, $name))->isStatic()) {
+            throw new \Error(sprintf('Cannot read static property %s::$%s as an instance field.', $item::class, $name));
+        }
+
+        return $item->$name;
+    };
+
     $result = [];
-
     foreach ($array as $item) {
-        $itemValue = match (true) {
-            is_array($item), $item instanceof ArrayAccess => $item[$value] ?? null,
-            is_object($item) && property_exists($item, $value) => $item->$value,
-            default => null,
-        };
-
+        $itemValue = $read($item, $value);
         if ($key === null) {
             $result[] = $itemValue;
-        } else {
-            $itemKey = match (true) {
-                is_array($item), $item instanceof ArrayAccess => $item[$key] ?? null,
-                is_object($item) && property_exists($item, $key) => $item->$key,
-                default => null,
-            };
-
-            if ($itemKey !== null) {
-                $result[$itemKey] = $itemValue;
-            }
+            continue;
         }
+
+        $itemKey = $read($item, $key);
+        if ($itemKey === null) {
+            continue;
+        }
+        if (!is_int($itemKey) && !is_string($itemKey)) {
+            throw new InvalidArgumentException(sprintf(
+                'Expected a string or integer index in field "%s", got %s.',
+                $key,
+                get_debug_type($itemKey),
+            ));
+        }
+        $result[$itemKey] = $itemValue;
     }
 
     return $result;
@@ -628,7 +648,7 @@ function array_pluck(array $array, string|int $value, string|int|null $key = nul
  *
  * @template T
  * @param T $value Value
- * @return ($value is array ? T : array{T})
+ * @return ($value is array ? T&array<array-key, mixed> : array{T})
  */
 function array_wrap(mixed $value): array
 {
@@ -791,7 +811,7 @@ function array_partition(array $array, callable $callback): array
  * @param array<array-key, T> $array Array
  * @param int $count Number of elements (1 by default)
  * @return T|array<array-key, T>
- * @throws InvalidArgumentException
+ * @throws InvalidArgumentException If the input is empty or the count is less than one
  */
 function array_random(array $array, int $count = 1): mixed
 {
@@ -799,12 +819,15 @@ function array_random(array $array, int $count = 1): mixed
         throw new InvalidArgumentException('Count must be at least 1');
     }
 
-    $keys = array_rand($array, min($count, count($array)));
-
-    if ($count === 1) {
-        return $array[$keys];
+    if ($array === []) {
+        throw new InvalidArgumentException('Cannot select a random element from an empty array');
     }
 
+    if ($count === 1) {
+        return $array[array_rand($array)];
+    }
+
+    $keys = array_rand($array, min($count, count($array)));
     $result = [];
     foreach ((array) $keys as $key) {
         $result[$key] = $array[$key];
@@ -854,7 +877,7 @@ function array_sort(array $array, callable $callback, bool $descending = false):
  * Sorts rows by an integer field, preserving their keys and input order for ties.
  *
  * @template TKey of array-key
- * @template TRow of array
+ * @template TRow
  * @param array<TKey, TRow> $rows
  * @param int|string $field Key of the integer in each row
  * @param bool $descending Sort highest values first
@@ -882,12 +905,17 @@ function array_sort_by_int_field(
         asort($values, SORT_REGULAR);
     }
 
-    // Restore the original rows in the order of the sorted keys.
-    return array_replace($values, $rows);
+    // The key sets are identical. Replacement keeps the sorted order and replaces every priority with its row.
+    /** @var array<TKey, TRow> $sorted */
+    $sorted = array_replace($values, $rows);
+
+    return $sorted;
 }
 
 /**
- * Recursively sorts array
+ * Sorts dense integer ranges by value and all other arrays by key, recursively.
+ *
+ * @throws InvalidArgumentException If the values cannot be compared using the requested flags
  *
  * @param array<array-key, mixed> $array Array
  * @param int $flags Sort flags
@@ -896,19 +924,37 @@ function array_sort_by_int_field(
  */
 function array_sort_recursive(array $array, int $flags = SORT_REGULAR, bool $descending = false): array
 {
-    foreach ($array as &$value) {
-        if (is_array($value)) {
-            $value = array_sort_recursive($value, $flags, $descending);
+    $sorted = [];
+    $size = count($array);
+    $dense = true;
+    foreach ($array as $key => $value) {
+        $dense = $dense && is_int($key) && $key >= 0 && $key < $size;
+        $sorted[$key] = is_array($value) ? array_sort_recursive($value, $flags, $descending) : $value;
+    }
+
+    if ($dense) {
+        if ($flags === SORT_REGULAR) {
+            if (array_any($sorted, static fn($v) => is_object($v))
+                && array_any($sorted, static fn($v) => is_int($v) || is_float($v))) {
+                throw new InvalidArgumentException('Cannot compare objects and numbers in the same list.');
+            }
+        } else {
+            foreach ($sorted as $item) {
+                if ($item === null || is_scalar($item) || ($flags !== SORT_NUMERIC && $item instanceof \Stringable)) {
+                    continue;
+                }
+
+                throw new InvalidArgumentException(sprintf('Cannot compare %s with sort flags %d.', get_debug_type($item), $flags));
+            }
         }
-    }
-
-    if (array_is_list($array)) {
-        $descending ? rsort($array, $flags) : sort($array, $flags);
+        array_multisort($sorted, $descending ? SORT_DESC : SORT_ASC, $flags);
+    } elseif ($descending) {
+        krsort($sorted, $flags);
     } else {
-        $descending ? krsort($array, $flags) : ksort($array, $flags);
+        ksort($sorted, $flags);
     }
 
-    return $array;
+    return $sorted;
 }
 
 /**
@@ -917,29 +963,23 @@ function array_sort_recursive(array $array, int $flags = SORT_REGULAR, bool $des
  * @param array<array-key, mixed> $array Array
  * @param string $glue Separator
  * @param string $lastGlue Last element separator
+ * @throws InvalidArgumentException If a value cannot be converted to a string
  * @return string
  */
 function array_join(array $array, string $glue = ', ', string $lastGlue = ''): string
 {
-    if (empty($array)) {
-        return '';
+    $parts = array_map(Text::stringify(...), $array);
+    if ($lastGlue === '' || count($parts) < 2) {
+        return implode($glue, $parts);
     }
 
-    if (count($array) === 1) {
-        return (string) reset($array);
-    }
+    $last = array_pop($parts);
 
-    if ($lastGlue === '') {
-        return implode($glue, $array);
-    }
-
-    $last = array_pop($array);
-
-    return implode($glue, $array) . $lastGlue . $last;
+    return implode($glue, $parts) . $lastGlue . $last;
 }
 
 /**
- * Chunks array by callback condition
+ * Groups entries by callback result, preserving input keys and order within each group.
  *
  * @template T
  * @param array<array-key, T> $array Array
@@ -949,24 +989,15 @@ function array_join(array $array, string $glue = ', ', string $lastGlue = ''): s
 function array_chunk_by(array $array, callable $callback): array
 {
     $result = [];
-    $currentKey = null;
-
     foreach ($array as $key => $value) {
-        $chunkKey = $callback($value, $key);
-
-        if ($chunkKey !== $currentKey) {
-            $currentKey = $chunkKey;
-            $result[$currentKey] = [];
-        }
-
-        $result[$currentKey][$key] = $value;
+        $result[$callback($value, $key)][$key] = $value;
     }
 
     return $result;
 }
 
 /**
- * Takes first N elements from array
+ * Takes the first N elements, or the last N when the limit is negative.
  *
  * @template T
  * @param array<array-key, T> $array Array
@@ -975,11 +1006,9 @@ function array_chunk_by(array $array, callable $callback): array
  */
 function array_take(array $array, int $limit): array
 {
-    if ($limit < 0) {
-        return array_slice($array, $limit, abs($limit), true);
-    }
-
-    return array_slice($array, 0, $limit, true);
+    return $limit < 0
+        ? array_slice($array, $limit, null, true)
+        : array_slice($array, 0, $limit, true);
 }
 
 /**
@@ -1005,16 +1034,32 @@ function array_skip(array $array, int $count): array
  */
 function array_unique_by(array $array, callable $callback): array
 {
-    $seen = [];
+    // Separate sets keep numeric strings distinct from integers without modifying the strings.
+    $integers = [];
+    $strings = [];
+    $other = [];
     $result = [];
 
     foreach ($array as $key => $value) {
-        $identifier = $callback($value, $key);
-
-        if (!in_array($identifier, $seen, true)) {
-            $seen[] = $identifier;
-            $result[$key] = $value;
+        $id = $callback($value, $key);
+        if (is_int($id)) {
+            if (isset($integers[$id])) {
+                continue;
+            }
+            $integers[$id] = true;
+        } elseif (is_string($id)) {
+            if (isset($strings[$id])) {
+                continue;
+            }
+            $strings[$id] = true;
+        } else {
+            if (in_array($id, $other, true)) {
+                continue;
+            }
+            $other[] = $id;
         }
+
+        $result[$key] = $value;
     }
 
     return $result;
@@ -1080,28 +1125,16 @@ function array_merge_recursive_distinct(array ...$arrays): array
  * Builds query string from array
  *
  * @param array<array-key, mixed> $array Array
- * @param string $prefix Key prefix
+ * @param string $prefix Unencoded top-level key
+ * @throws InvalidArgumentException If a value cannot be converted to a string
  * @return string
  */
 function array_query(array $array, string $prefix = ''): string
 {
-    $query = [];
+    $pairs = [];
+    Text::appendQuery($array, $prefix === '' ? null : rawurlencode($prefix), $pairs);
 
-    foreach ($array as $key => $value) {
-        if ($prefix === '') {
-            $newKey = rawurlencode((string) $key);
-        } else {
-            $newKey = $prefix . '[' . rawurlencode((string) $key) . ']';
-        }
-
-        if (is_array($value)) {
-            $query[] = array_query($value, $newKey);
-        } else {
-            $query[] = $newKey . '=' . rawurlencode((string) $value);
-        }
-    }
-
-    return implode('&', $query);
+    return implode('&', $pairs);
 }
 
 /**
@@ -1137,6 +1170,11 @@ function array_filter_null(array $array): array
     return array_filter($array, static fn(mixed $value) => $value !== null);
 }
 
+/**
+ * Uses the Arrayable representation before considering iteration.
+ *
+ * @return array<array-key, mixed>
+ */
 function to_array(mixed $var): array
 {
     if ($var instanceof Arrayable) return $var->toArray();
