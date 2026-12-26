@@ -31,6 +31,9 @@
             "pestphp/pest-plugin": true
         }
     },
+    "scripts": {
+        "test": "@php vendor/bin/pest"
+    },
     "minimum-stability": "stable",
     "extra": {
         "branch-alias": {
