@@ -11,6 +11,7 @@ use Componenta\Arrayable\Arrayable;
 use Componenta\Types\TypeMode;
 use Componenta\Types\ValueType;
 use InvalidArgumentException;
+use ReflectionReference;
 use TypeError;
 
 /**
@@ -1107,14 +1108,23 @@ function array_merge_recursive_distinct(array ...$arrays): array
     $result = array_shift($arrays) ?? [];
 
     foreach ($arrays as $array) {
+        $referenceReplacements = [];
         foreach ($array as $key => $value) {
             if (is_int($key)) {
                 $result[] = $value;
-            } elseif (is_array($value) && isset($result[$key]) && is_array($result[$key])) {
-                $result[$key] = array_merge_recursive_distinct($result[$key], $value);
+                continue;
+            }
+            if (is_array($value) && isset($result[$key]) && is_array($result[$key])) {
+                $value = array_merge_recursive_distinct($result[$key], $value);
+            }
+            if (array_key_exists($key, $result) && ReflectionReference::fromArrayElement($result, $key) !== null) {
+                $referenceReplacements[$key] = $value;
             } else {
                 $result[$key] = $value;
             }
+        }
+        if ($referenceReplacements !== []) {
+            $result = array_replace($result, $referenceReplacements);
         }
     }
 

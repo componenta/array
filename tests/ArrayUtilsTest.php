@@ -1369,6 +1369,26 @@ final class ArrayUtilsTest extends TestCase
         $this->assertSame(['a' => 2, 'b' => ['c' => 2, 'd' => 3]], $result);
     }
 
+    public function testArrayMergeRecursiveDistinctKeepsCallerReferencesUnchanged(): void
+    {
+        $status = 'original';
+        $settings = ['host' => 'local'];
+        $original = ['status' => &$status, 'settings' => &$settings, 7 => 'first'];
+
+        $result = array_merge_recursive_distinct($original, [
+            'status' => 'updated',
+            'settings' => ['port' => 80],
+            'added' => 'new',
+            0 => 'second',
+        ]);
+
+        $this->assertSame([
+            'status' => 'updated', 'settings' => ['host' => 'local', 'port' => 80],
+            7 => 'first', 'added' => 'new', 8 => 'second',
+        ], $result);
+        $this->assertSame(['status' => 'original', 'settings' => ['host' => 'local'], 7 => 'first'], $original);
+    }
+
     public function testArrayQueryBuildsQueryString(): void
     {
         $array = ['name' => 'Martin', 'age' => 30];
